@@ -1,35 +1,56 @@
 import streamlit as st
 import tensorflow as tf
 from tensorflow import keras
-from tensorflow.keras.preprocessing import image
-import numpy as np
-from PIL import Image, ImageOps
+from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 
-# config page
+# ⚠️ QUAN TRỌNG: Phải dùng preprocess_input của MobileNetV2
+# preprocess_input scale pixel từ [0, 255] → [-1, 1]
+# Phải GIỐNG HOÀN TOÀN với preprocessing lúc train
+# (Lỗi cũ: train dùng preprocess_input nhưng app dùng samplewise_center → predict sai)
+
+import numpy as np
+from PIL import Image
+
+# ─────────────────────────────────────────
+# Config trang
+# ─────────────────────────────────────────
 st.set_page_config(
     page_title="ASL",
-    page_icon="👻",
+    page_icon="🤟",
     layout="centered",
     initial_sidebar_state="expanded",
 )
 
-st.title("Nhận diện chữ bằng ngôn ngữ kí hiệu")
+st.title("🤟 Nhận diện chữ bằng ngôn ngữ ký hiệu (ASL)")
 
 
-# -------------------------
-# load model
-# -------------------------
+# ─────────────────────────────────────────
+# Load model — dùng @st.cache_resource để
+# không load lại mỗi lần người dùng tương tác
+# ─────────────────────────────────────────
 @st.cache_resource
-def load_model(model_url):
-    model = keras.models.load_model(model_url)
+def load_model(model_path):
+    model = keras.models.load_model(model_path)
     return model
 
 
-model = load_model("asl_model.h5")
+# Thử load format mới (.keras) trước, fallback về .h5
+try:
+    model = load_model("asl_model_best.keras")  # model tốt nhất từ ModelCheckpoint
+    st.sidebar.success("Loaded: asl_model_best.keras")
+except Exception:
+    try:
+        model = load_model("asl_model.h5")
+        st.sidebar.success("Loaded: asl_model.h5")
+    except Exception as e:
+        st.error(f"Không tìm thấy model: {e}")
+        st.stop()
 
-# -------------------------
-# tao danh sach lop (class)
-# -------------------------
+# ─────────────────────────────────────────
+# Danh sách class — thứ tự phải khớp với
+# class_indices lúc train (ImageDataGenerator
+# sort theo alphabet tự động)
+# ─────────────────────────────────────────
 class_names = [
     "A",
     "B",
@@ -58,64 +79,112 @@ class_names = [
     "Y",
     "Z",
     "del",
-    "space",
     "nothing",
+    "space",
+    # ⚠️ ImageDataGenerator sort theo alphabet:
+    # "del" < "nothing" < "space" theo ASCII
+    # Kiểm tra lại bằng: print(train_generator.class_indices)
 ]
-IMG_SIZE = 64
+
+IMG_SIZE = 224  # Phải khớp với IMG_SIZE lúc train MobileNetV2
 
 
-# -------------------------
-# ham ho tro (xu ly hinh anh input)
-# -------------------------
-def preprocess_image(pil_img, input_size=(64, 64)):
-    pil_img = pil_img.convert("RGB")  # Convert về RGB (tránh lỗi với hình RGBA)
-    img = pil_img.resize(
-        input_size
-    )  # Resize hình cho phù hợp với input size của mô hình
-    img_array = image.img_to_array(
-        img
-    )  # Chuyển từ kiểu dữ liệu hình sang kiểu numpy array
+# ─────────────────────────────────────────
+# Hàm tiền xử lý ảnh — PHẢI giống hệt lúc train
+# ─────────────────────────────────────────
+def preprocess_image(pil_img):
+    """
+    Chuẩn bị ảnh đầu vào cho model MobileNetV2.
+    Pipeline: RGB → Resize → numpy array → preprocess_input (scale [-1,1]) → thêm batch dim
+    """
+    # Bước 1: Convert về RGB (ảnh PNG có thể có kênh alpha RGBA)
+    img = pil_img.convert("RGB")
 
-    img_array = np.expand_dims(img_array, axis=0)  # Thêm n=1 để batch_size=1
-    test_datagen = image.ImageDataGenerator(  # Bắt buộc áp dụng các phương pháp tiền xử lý như tập train
-        samplewise_center=True, samplewise_std_normalization=True
-    )
-    img_generator = test_datagen.flow(
-        img_array, batch_size=1
-    )  # Thay vì sử dụng `flow_from_directory` thì chỉ sử dụng `flow`
-    return img_generator
+    # Bước 2: Resize về đúng kích thước model yêu cầu
+    img = img.resize((IMG_SIZE, IMG_SIZE))
+
+    # Bước 3: Chuyển sang numpy array — shape: (224, 224, 3)
+    img_array = np.array(img, dtype=np.float32)
+
+    # Bước 4: preprocess_input của MobileNetV2
+    # Scale từ [0,255] → [-1, 1] (đây là cách MobileNetV2 được train)
+    img_array = preprocess_input(img_array)
+
+    # Bước 5: Thêm batch dimension — shape: (1, 224, 224, 3)
+    # Model luôn nhận input dạng batch, dù chỉ có 1 ảnh
+    img_array = np.expand_dims(img_array, axis=0)
+
+    return img_array
 
 
-# -------------------------
-# tao giao dien
-# -------------------------
-# chon kieu test
-input_type = st.selectbox("Choose a type: ", ("Upload image", "Use camera"), index=0)
-
-# kiem tra kieu chon
-if input_type == "Use camera":
-    st.warning("This feature is not done!")
-
-# khung input hinh
-uploaded_file = st.file_uploader(
-    label="Upload an image of a hand sign: ", type=["jpg", "jepg", "png"]
+# ─────────────────────────────────────────
+# Giao diện
+# ─────────────────────────────────────────
+input_type = st.selectbox(
+    "Chọn cách nhập ảnh:", ("Upload image", "Use camera"), index=0
 )
 
-# not found hinh anh upload
-if input_type == "Upload image" and uploaded_file is None:
-    st.error("The image is not found!")
-elif input_type == "Upload image" and uploaded_file is not None:
-    img = Image.open(uploaded_file)
-    st.image(img, caption="Uploaded image", use_container_width=True)
+img = None  # khởi tạo biến ảnh
 
-if st.button("Predict"):
-    # loading
-    with st.spinner("Predicting..."):
-        img_input = preprocess_image(img)
+if input_type == "Use camera":
+    camera_input = st.camera_input("Chụp ảnh ký hiệu tay:")
+    if camera_input is not None:
+        img = Image.open(camera_input)
+        st.image(img, caption="Ảnh từ camera", use_container_width=True)
+    else:
+        st.info("📷 Nhấn nút camera để chụp ảnh")
 
-        # du doan hinh anh
-    predictions = model.predict(img_input)
-    prediction_idx = np.argmax(predictions)
-    predicted_label = class_names[prediction_idx]
-    confidence = np.max(predictions)
-    st.success(f"**Prediction:** {predicted_label} with {confidence*100:.2f}% confidence.")
+else:  # Upload image
+    uploaded_file = st.file_uploader(
+        "Upload ảnh ký hiệu tay (JPG, JPEG, PNG):", type=["jpg", "jpeg", "png"]
+    )
+    if uploaded_file is not None:
+        img = Image.open(uploaded_file)
+        st.image(img, caption="Ảnh đã upload", use_container_width=True)
+    else:
+        st.info("📤 Chọn một file ảnh để bắt đầu")
+
+# ─────────────────────────────────────────
+# Predict
+# ─────────────────────────────────────────
+if img is not None:
+    if st.button("🔍 Nhận diện", type="primary"):
+        with st.spinner("Đang phân tích..."):
+            # Tiền xử lý ảnh
+            img_input = preprocess_image(img)
+
+            # Dự đoán — model.predict trả về array shape (1, 29)
+            # mỗi giá trị là xác suất thuộc về class đó
+            predictions = model.predict(img_input, verbose=0)
+
+            # argmax: lấy index có xác suất cao nhất
+            prediction_idx = np.argmax(predictions[0])
+            predicted_label = class_names[prediction_idx]
+            confidence = float(predictions[0][prediction_idx])
+
+        # Hiển thị kết quả chính
+        if confidence >= 0.7:
+            st.success(
+                f"✅ **Kết quả:** `{predicted_label}` — Độ tin cậy: **{confidence*100:.1f}%**"
+            )
+        elif confidence >= 0.4:
+            st.warning(
+                f"⚠️ **Kết quả:** `{predicted_label}` — Độ tin cậy: **{confidence*100:.1f}%** (không chắc lắm)"
+            )
+        else:
+            st.error(
+                f"❌ **Kết quả:** `{predicted_label}` — Độ tin cậy: **{confidence*100:.1f}%** (rất không chắc)"
+            )
+
+        # Top 3 dự đoán
+        st.subheader("📊 Top 3 dự đoán:")
+        top3_idx = np.argsort(predictions[0])[::-1][:3]
+        for rank, idx in enumerate(top3_idx):
+            label = class_names[idx]
+            prob = float(predictions[0][idx])
+            bar_color = "🥇" if rank == 0 else ("🥈" if rank == 1 else "🥉")
+            st.write(f"{bar_color} `{label}` — {prob*100:.2f}%")
+            st.progress(prob)
+else:
+    if input_type == "Upload image":
+        st.warning("⚠️ Vui lòng upload ảnh trước khi nhận diện")
